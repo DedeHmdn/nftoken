@@ -23,20 +23,15 @@ CLI interaktif untuk [nftoken.comdev.cyou](https://nftoken.comdev.cyou/): genera
 
 Tidak ada `npm install`. Semua yang dipakai adalah modul bawaan Node.js.
 
-## Menjalankan
+## Pasang
 
 ```bash
-cd /root/nftoken
+git clone https://github.com/DedeHmdn/nftoken.git
+cd nftoken
 node nftoken.js
 ```
 
-Atau:
-
-```bash
-npm start
-```
-
-Argumen apa pun ditolak:
+Tidak ada `npm install` dan tidak ada opsi command-line. Semua tindakan lewat nomor menu. Menjalankan dengan argumen akan ditolak:
 
 ```bash
 node nftoken.js foo
