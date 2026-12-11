@@ -1,6 +1,6 @@
-# NFToken CLI
+# NFToken
 
-CLI interaktif untuk [nftoken.comdev.cyou](https://nftoken.comdev.cyou/): generate token Netflix berdasarkan negara, lihat detail akun, ambil link login PC/Android/TV, dan konversi cookie Netflix menjadi token. Ditulis dengan Node.js murni, tanpa dependensi npm.
+interaktif untuk [nftoken.comdev.cyou](https://nftoken.comdev.cyou/): generate token Netflix berdasarkan negara, lihat detail akun, ambil link login PC/Android/TV, dan konversi cookie Netflix menjadi token. Ditulis dengan Node.js murni, tanpa dependensi npm.
 
 ## Fitur
 
