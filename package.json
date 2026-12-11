@@ -1,0 +1,23 @@
+{
+  "name": "nftoken-cli",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CLI interaktif NFToken untuk generate token Netflix per negara dan konversi cookie.",
+  "main": "nftoken.js",
+  "bin": {
+    "nftoken": "nftoken.js"
+  },
+  "scripts": {
+    "start": "node nftoken.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "netflix",
+    "nftoken",
+    "cookie",
+    "cli"
+  ],
+  "license": "MIT"
+}
