@@ -14,7 +14,7 @@ const BASE_URL = `https://${HOST}`;
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36';
 const REQUEST_TIMEOUT = 30000;
 const GENERATE_TIMEOUT = 180000;
-const VERIFY_TIMEOUT = 300000;
+const VERIFY_TIMEOUT = 180000;
 const CACHE_DIR = path.join(os.homedir(), '.nftoken');
 const EXTENSION_DIR = process.env.NFTOKEN_EXTENSION
   ? path.resolve(process.env.NFTOKEN_EXTENSION)
@@ -546,9 +546,11 @@ function findChrome() {
 }
 
 function canOpenBrowser() {
-  if (!findChrome()) return false;
-  if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return false;
-  return true;
+  return Boolean(findChrome());
+}
+
+function needsHeadless() {
+  return process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 }
 
 function waitForFile(file, timeout, state) {
@@ -795,8 +797,11 @@ async function launchBrowser() {
     '--disable-sync',
     '--disable-features=Translate,MediaRouter',
     '--window-size=1280,900',
+    '--hide-scrollbars',
+    '--mute-audio',
     ...sandboxFlags
   ];
+  if (needsHeadless()) args.push('--headless=new');
   if (extension) {
     args.push(`--load-extension=${extension}`, `--disable-extensions-except=${extension}`);
   } else {
@@ -913,7 +918,7 @@ async function solveCaptcha(session) {
     },
     VERIFY_TIMEOUT,
     700,
-    'hCaptcha tidak selesai. Pastikan solver aktif, lalu coba lagi.'
+    'hCaptcha tidak selesai. Kuota gratis solver mungkin habis (reset 00:00 UTC), atau halaman gagal dimuat. Coba lagi.'
   );
 }
 
@@ -1019,7 +1024,7 @@ async function generateTokens(prompt, country, session = null) {
   let ownSession = false;
   if (!session) {
     if (!canOpenBrowser()) {
-      throw new AppError('Solver hCaptcha otomatis membutuhkan Chrome/Chromium dengan tampilan grafis (DISPLAY).');
+      throw new AppError('Solver hCaptcha otomatis membutuhkan Chrome, Chromium, Edge, atau Brave.');
     }
     if (!findSolverExtension()) {
       throw new AppError('Modul solver hCaptcha tidak ditemukan. Set NFTOKEN_EXTENSION ke folder extension.');
@@ -1274,22 +1279,33 @@ async function showCountryDetail(country, session = null) {
 }
 
 async function generateFlow(prompt) {
-  const useBrowser = canOpenBrowser() && Boolean(findSolverExtension());
+  if (!canOpenBrowser()) {
+    console.log(yellow('Chrome atau Chromium tidak ditemukan. Generate token membutuhkan browser.'));
+    return;
+  }
+  if (!findSolverExtension()) {
+    console.log(yellow('Modul solver hCaptcha tidak ditemukan. Set NFTOKEN_EXTENSION ke folder extension.'));
+    return;
+  }
   let session = null;
-  if (useBrowser) {
-    try {
-      session = await launchBrowser();
-      await poll(
-        async () => session.evaluate(`(() => Boolean(document.querySelector('#btn-generate')))()`),
-        60000,
-        500,
-        'Halaman NFToken tidak siap. Coba lagi.'
-      );
-    } catch (error) {
-      printError(error);
-      if (session) await session.close();
-      return;
-    }
+  try {
+    session = await launchBrowser();
+    await poll(
+      async () =>
+        session.evaluate(`(() => {
+          try { window.Swal && Swal.close(); } catch (error) {}
+          const button = document.querySelector('#btn-generate');
+          if (!button || button.disabled) return null;
+          return (button.textContent || 'siap').trim();
+        })()`),
+      60000,
+      500,
+      'Halaman NFToken tidak siap. Coba lagi.'
+    );
+  } catch (error) {
+    printError(error);
+    if (session) await session.close();
+    return;
   }
   try {
     let country = null;

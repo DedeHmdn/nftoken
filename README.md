@@ -17,8 +17,8 @@ interaktif untuk [nftoken.comdev.cyou](https://nftoken.comdev.cyou/): generate t
 ## Kebutuhan
 
 - Node.js 22 atau lebih baru.
-- Chrome, Chromium, Edge, atau Brave.
-- Tampilan grafis (X11/Wayland di Linux). Browser dijalankan headful karena solver hCaptcha bekerja di dalam halaman.
+- Chrome, Chromium, Edge, atau Brave. Chrome 137+ menghapus `--load-extension`; untuk versi itu gunakan Chromium atau Chrome for Testing.
+- Tidak perlu tampilan grafis. Di Linux tanpa `DISPLAY`/`WAYLAND_DISPLAY`, browser dijalankan dalam mode headless; bila tampilan tersedia, jendela browser dibuka.
 - Folder `extension/` (sudah disertakan di repo). Bisa diarahkan ke folder lain lewat `NFTOKEN_EXTENSION`.
 
 Tidak ada `npm install`. Semua yang dipakai adalah modul bawaan Node.js.
@@ -88,12 +88,12 @@ Server memakai hCaptcha dengan site key `26283c72-d426-4f4a-9d68-0bf4ba6c2d8c`. 
 
 CLI menyelesaikannya tanpa centang manual:
 
-1. Browser Chrome/Chromium dibuka dengan profil persisten di `~/.nftoken/browser` dan memuat folder `extension/`.
+1. Browser Chrome/Chromium dibuka dengan profil persisten di `~/.nftoken/browser` dan memuat folder `extension/`. Tanpa tampilan grafis, browser berjalan headless.
 2. Extension solver mendaftarkan kunci gratisnya sendiri saat pertama kali dipasang, lalu menyelesaikan tantangan hCaptcha di halaman.
 3. Sebelum tombol Generate diklik, CLI menambal `window.fetch` di halaman. Permintaan `/api/generate` milik halaman ditahan dan `hcaptchaToken` yang dikirim aplikasi ditangkap.
 4. Token hCaptcha dipakai untuk memanggil `/api/generate` dari dalam sesi browser yang sama, lalu hasil SSE-nya diparse seperti biasa.
 
-Profil browser dipertahankan antar-jalankan supaya kunci gratis extension tidak didaftarkan ulang setiap kali. Hapus `~/.nftoken/browser` bila ingin memulai dari profil bersih. Kunci gratis dibatasi 100 penyelesaian per hari dan direset tengah malam UTC.
+Profil browser dipertahankan antar-jalankan supaya kunci gratis extension tidak didaftarkan ulang setiap kali. Hapus `~/.nftoken/browser` bila ingin memulai dari profil bersih. Kunci gratis dibatasi 100 penyelesaian per hari dan ada batas tambahan per jaringan yang direset pukul 00:00 UTC.
 
 Bila hCaptcha dinonaktifkan server, CLI langsung memanggil API tanpa membuka browser.
 
@@ -128,15 +128,15 @@ Konversi tidak memerlukan hCaptcha. Cookie yang tidak valid atau kedaluwarsa men
 
 **"Situs mengembalikan halaman verifikasi"** — checkpoint Vercel menolak permintaan. CLI memakai cipher TLS Chrome dan ALPN HTTP/1.1 agar lolos; bila tetap muncul, coba lagi beberapa saat kemudian.
 
-**"Tidak ada tampilan grafis untuk membuka browser"** — solver hCaptcha membutuhkan browser headful. Jalankan dari sesi desktop atau atur `DISPLAY`/`WAYLAND_DISPLAY`.
-
 **"Modul solver hCaptcha tidak ditemukan"** — folder `extension/` hilang. Salin ulang dari repo, atau set `NFTOKEN_EXTENSION` ke folder extension yang valid (harus berisi `manifest.json`).
+
+**Solver tidak aktif di Chrome 137+** — Chrome branded menghapus `--load-extension`. Pasang Chromium atau Chrome for Testing, lalu set `CHROME_PATH` ke binary itu.
 
 **"Profil browser sedang dipakai proses lain"** — ada jendela Chromium NFToken yang masih terbuka. Tutup jendela itu, lalu ulangi.
 
-**"hCaptcha tidak selesai"** — extension gagal menyelesaikan tantangan dalam batas waktu. Coba lagi; bila berulang, hapus `~/.nftoken/browser` agar extension mendaftar ulang.
+**"hCaptcha tidak selesai"** — extension gagal menyelesaikan tantangan. Kuota gratis solver mungkin habis; batas per jaringan direset pukul 00:00 UTC. Bila berulang, hapus `~/.nftoken/browser` agar extension mendaftar ulang.
 
-**Kuota solver habis** — kunci gratis dibatasi 100 penyelesaian per hari dan reset pukul 00:00 UTC.
+**Kuota solver habis** — kunci gratis dibatasi 100 penyelesaian per hari ditambah batas per jaringan, reset pukul 00:00 UTC.
 
 **Cookie ditolak** — `NetflixId`/`SecureNetflixId` salah, kedaluwarsa, atau diblokir Netflix. Konversi hanya membaca cookie yang masih hidup.
 
