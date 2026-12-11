@@ -615,12 +615,21 @@ class BrowserSession {
     this.pending = new Map();
     this.closed = false;
     this.closing = false;
+    this.extensionContextId = null;
     ws.addEventListener('message', (event) => {
       let message;
       try {
         message = JSON.parse(event.data);
       } catch {
         return;
+      }
+      if (message.method === 'Runtime.executionContextCreated') {
+        const context = message.params && message.params.context;
+        if (context && typeof context.origin === 'string' && context.origin.startsWith('chrome-extension://')) {
+          this.extensionContextId = context.id;
+        }
+      } else if (message.method === 'Runtime.executionContextsCleared') {
+        this.extensionContextId = null;
       }
       if (message.id) {
         const entry = this.pending.get(message.id);
@@ -702,6 +711,28 @@ class BrowserSession {
       'Runtime.evaluate',
       {
         expression,
+        awaitPromise: true,
+        returnByValue: true
+      },
+      timeout
+    );
+    if (response.exceptionDetails) {
+      const text =
+        (response.exceptionDetails.exception && response.exceptionDetails.exception.description) ||
+        response.exceptionDetails.text ||
+        'Perintah browser gagal.';
+      throw new AppError(String(text).split('\n')[0]);
+    }
+    return response.result ? response.result.value : undefined;
+  }
+
+  async evaluateExtension(expression, timeout = 5000) {
+    if (this.extensionContextId === null) return undefined;
+    const response = await this.send(
+      'Runtime.evaluate',
+      {
+        expression,
+        contextId: this.extensionContextId,
         awaitPromise: true,
         returnByValue: true
       },
@@ -874,6 +905,36 @@ const CAPTCHA_PATCH = `(() => {
   return 'patched';
 })()`;
 
+const SOLVER_FAILURES = {
+  ip_daily_cap: 'Kuota solver gratis untuk jaringan ini habis. Reset pukul 00:00 UTC, atau pasang kunci NoneCap sendiri.',
+  free_limit_reached: 'Kuota solver gratis harian habis (100/hari). Reset pukul 00:00 UTC.',
+  daily_limit: 'Kuota harian kunci NoneCap habis. Coba lagi besok atau pasang kunci lain.',
+  no_credits: 'Kredit NoneCap habis. Isi ulang di dashboard.nonecap.com.',
+  account_paused: 'Akun NoneCap dijeda. Periksa dashboard.nonecap.com.',
+  key_rejected: 'Kunci NoneCap ditolak. Hapus ~/.nftoken/browser agar extension mendaftar ulang, atau pasang kunci sendiri.',
+  network_refused: 'Alamat jaringan ini ditolak oleh NoneCap.',
+  host_requires_key: 'Situs ini memerlukan kunci NoneCap berbayar. Pasang kunci NoneCap sendiri.',
+  no_geometry: 'Extension tidak menemukan tantangan hCaptcha di halaman. Coba lagi.'
+};
+
+async function solverFailure(session, since) {
+  let status;
+  try {
+    status = await session.evaluateExtension(
+      `new Promise((resolve) => chrome.storage.local.get(['recentSolves'], resolve))`
+    );
+  } catch {
+    return null;
+  }
+  const entries =
+    status && status.recentSolves && Array.isArray(status.recentSolves.entries)
+      ? status.recentSolves.entries
+      : [];
+  const failure = entries.find((entry) => entry && entry.reason && Number(entry.at) >= since);
+  if (!failure) return null;
+  return SOLVER_FAILURES[failure.reason] || `Solver hCaptcha gagal: ${failure.reason}. Coba lagi nanti.`;
+}
+
 async function solveCaptcha(session) {
   await poll(
     async () =>
@@ -892,12 +953,14 @@ async function solveCaptcha(session) {
   );
   await session.send('Page.bringToFront');
   await session.evaluate(CAPTCHA_PATCH);
+  const startedAt = Date.now();
   await session.evaluate(`(() => {
     const button = document.querySelector('#btn-generate');
     if (button) button.click();
     return true;
   })()`);
   console.log(dim('Menyelesaikan hCaptcha otomatis...'));
+  let nextSolverCheck = startedAt;
   return poll(
     async () => {
       const state = await session.evaluate(`(() => {
@@ -914,11 +977,20 @@ async function solveCaptcha(session) {
         error.fatal = true;
         throw error;
       }
+      if (session.extensionContextId !== null && Date.now() >= nextSolverCheck) {
+        nextSolverCheck = Date.now() + 2000;
+        const message = await solverFailure(session, startedAt - 1000);
+        if (message) {
+          const error = new AppError(message);
+          error.fatal = true;
+          throw error;
+        }
+      }
       return null;
     },
     VERIFY_TIMEOUT,
     700,
-    'hCaptcha tidak selesai. Kuota gratis solver mungkin habis (reset 00:00 UTC), atau halaman gagal dimuat. Coba lagi.'
+    'hCaptcha tidak selesai dalam 3 menit. Coba lagi; bila berulang, hapus ~/.nftoken/browser agar extension mendaftar ulang.'
   );
 }
 
