@@ -8,7 +8,7 @@ CLI interaktif untuk [nftoken.comdev.cyou](https://nftoken.comdev.cyou/): genera
 - Generate token per negara atau acak dari seluruh stok.
 - Daftar negara diurutkan berdasarkan stok, pencarian kode atau nama negara, dan muat ulang daftar.
 - Detail negara sebelum generate: stok, status ketersediaan, status alat, dan sisa kuota.
-- Verifikasi hCaptcha sekali, lalu grace token dipakai ulang sampai kedaluwarsa.
+- Verifikasi hCaptcha otomatis lewat solver lokal; tanpa centang manual.
 - Tampilan detail akun: email, paket, kualitas, masa aktif, profil, dan info akun lain dari server.
 - Link login untuk PC, Android, dan TV.
 - Konversi cookie dari tempelan langsung, file Netscape TSV, JSON, atau raw string.
@@ -17,8 +17,9 @@ CLI interaktif untuk [nftoken.comdev.cyou](https://nftoken.comdev.cyou/): genera
 ## Kebutuhan
 
 - Node.js 22 atau lebih baru.
-- Chrome, Chromium, Edge, atau Brave untuk alur verifikasi hCaptcha otomatis.
-- Tampilan grafis (X11/Wayland di Linux) untuk membuka browser. Tanpa tampilan, verifikasi dilakukan manual lewat browser lain.
+- Chrome, Chromium, Edge, atau Brave.
+- Tampilan grafis (X11/Wayland di Linux). Browser dijalankan headful karena solver hCaptcha bekerja di dalam halaman.
+- Folder `extension/` (sudah disertakan di repo). Bisa diarahkan ke folder lain lewat `NFTOKEN_EXTENSION`.
 
 Tidak ada `npm install`. Semua yang dipakai adalah modul bawaan Node.js.
 
@@ -60,7 +61,7 @@ Alur:
    - Kode dua huruf (`ID`, `US`, `IN`) atau nama negara (`Indonesia`, `Brazil`) memilih langsung.
    - `r` memuat ulang daftar negara dari server.
 2. Detail negara ditampilkan: stok, status, status alat, kuota. Negara dengan stok kosong atau alat nonaktif tidak bisa dipakai.
-3. Verifikasi hCaptcha bila diaktifkan server.
+3. hCaptcha diselesaikan otomatis di browser yang dibuka CLI.
 4. Token dibuat dan ditampilkan beserta link login.
 
 Contoh keluaran:
@@ -90,29 +91,18 @@ Link PC memakai nilai dari server. Bila server tidak mengirim link PC, CLI membu
 
 Server memakai hCaptcha dengan site key `26283c72-d426-4f4a-9d68-0bf4ba6c2d8c`. Generate ditolak dengan HTTP 403 dan `requiresHCaptcha: true` sampai verifikasi selesai.
 
-Dua jalur yang disediakan CLI:
+CLI menyelesaikannya tanpa centang manual:
 
-**A. Browser otomatis** (Chrome/Chromium dan tampilan grafis tersedia)
+1. Browser Chrome/Chromium dibuka dengan profil persisten di `~/.nftoken/browser` dan memuat folder `extension/`.
+2. Extension solver mendaftarkan kunci gratisnya sendiri saat pertama kali dipasang, lalu menyelesaikan tantangan hCaptcha di halaman.
+3. Sebelum tombol Generate diklik, CLI menambal `window.fetch` di halaman. Permintaan `/api/generate` milik halaman ditahan dan `hcaptchaToken` yang dikirim aplikasi ditangkap.
+4. Token hCaptcha dipakai untuk memanggil `/api/generate` dari dalam sesi browser yang sama, lalu hasil SSE-nya diparse seperti biasa.
 
-1. CLI membuka jendela browser baru menuju situs.
-2. CLI menekan tombol Generate Token; modal hCaptcha muncul.
-3. Selesaikan centang "Aku manusia" dan tantangan hCaptcha yang muncul.
-4. Setelah hCaptcha selesai, aplikasi situs menyimpan grace token di `sessionStorage`. CLI menangkapnya, menutup browser, lalu memanggil API sendiri.
-5. Grace token disimpan di `~/.nftoken/grace.json` dengan permission `600` dan dipakai ulang pada generate berikutnya selama masih berlaku (dikurangi margin 5 detik).
+Profil browser dipertahankan antar-jalankan supaya kunci gratis extension tidak didaftarkan ulang setiap kali. Hapus `~/.nftoken/browser` bila ingin memulai dari profil bersih. Kunci gratis dibatasi 100 penyelesaian per hari dan direset tengah malam UTC.
 
-**B. Manual** (tanpa tampilan grafis atau browser tidak ditemukan)
+Bila hCaptcha dinonaktifkan server, CLI langsung memanggil API tanpa membuka browser.
 
-1. Buka `https://nftoken.comdev.cyou/` di browser.
-2. Klik Generate Token, selesaikan hCaptcha.
-3. Buka DevTools (F12) > Console, jalankan:
-
-   ```js
-   copy(sessionStorage.getItem("nftoken_hcaptcha_grace"))
-   ```
-
-4. Tempel hasilnya di prompt CLI. JSON lengkap `{"token":"...","expiresAt":...}` maupun token saja diterima.
-
-Grace token yang ditolak server dihapus otomatis, lalu CLI meminta verifikasi ulang.
+**Third-party:** solver hCaptcha memakai [NoneCap Extension](https://github.com/nonecap/nonecap-extension) v0.3.109, lisensi MIT, Copyright (c) 2026 NoneCap. Salinan lisensi ada di `extension/LICENSE`. Extension ini pihak ketiga dan dapat berubah sewaktu-waktu; bila pengembangannya berhenti, alur otomatis ikut berhenti.
 
 ### 2. Convert Cookie
 
@@ -143,9 +133,15 @@ Konversi tidak memerlukan hCaptcha. Cookie yang tidak valid atau kedaluwarsa men
 
 **"Situs mengembalikan halaman verifikasi"** — checkpoint Vercel menolak permintaan. CLI memakai cipher TLS Chrome dan ALPN HTTP/1.1 agar lolos; bila tetap muncul, coba lagi beberapa saat kemudian.
 
-**"Tidak ada tampilan grafis untuk membuka browser"** — jalankan dari sesi desktop, atau pakai jalur manual dengan menempel grace token.
+**"Tidak ada tampilan grafis untuk membuka browser"** — solver hCaptcha membutuhkan browser headful. Jalankan dari sesi desktop atau atur `DISPLAY`/`WAYLAND_DISPLAY`.
 
-**"Grace token tidak valid"** — token sudah kedaluwarsa atau tidak cocok. Verifikasi ulang lewat browser.
+**"Modul solver hCaptcha tidak ditemukan"** — folder `extension/` hilang. Salin ulang dari repo, atau set `NFTOKEN_EXTENSION` ke folder extension yang valid (harus berisi `manifest.json`).
+
+**"Profil browser sedang dipakai proses lain"** — ada jendela Chromium NFToken yang masih terbuka. Tutup jendela itu, lalu ulangi.
+
+**"hCaptcha tidak selesai"** — extension gagal menyelesaikan tantangan dalam batas waktu. Coba lagi; bila berulang, hapus `~/.nftoken/browser` agar extension mendaftar ulang.
+
+**Kuota solver habis** — kunci gratis dibatasi 100 penyelesaian per hari dan reset pukul 00:00 UTC.
 
 **Cookie ditolak** — `NetflixId`/`SecureNetflixId` salah, kedaluwarsa, atau diblokir Netflix. Konversi hanya membaca cookie yang masih hidup.
 
@@ -155,7 +151,8 @@ Konversi tidak memerlukan hCaptcha. Cookie yang tidak valid atau kedaluwarsa men
 
 ```
 nftoken/
-├── nftoken.js    CLI, klien HTTP, alur menu, verifikasi hCaptcha
+├── nftoken.js    CLI, klien HTTP, alur menu, solver hCaptcha
+├── extension/    NoneCap Extension (MIT), solver hCaptcha
 ├── package.json  metadata, tanpa dependensi
 ├── README.md
 ├── LICENSE
@@ -164,4 +161,6 @@ nftoken/
 
 ## Lisensi
 
-MIT. Lihat `LICENSE`.
+MIT untuk CLI. Lihat `LICENSE`.
+
+Folder `extension/` adalah [NoneCap Extension](https://github.com/nonecap/nonecap-extension), lisensi MIT, Copyright (c) 2026 NoneCap. Teks lisensinya ada di `extension/LICENSE`.

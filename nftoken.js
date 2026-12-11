@@ -16,7 +16,10 @@ const REQUEST_TIMEOUT = 30000;
 const GENERATE_TIMEOUT = 180000;
 const VERIFY_TIMEOUT = 300000;
 const CACHE_DIR = path.join(os.homedir(), '.nftoken');
-const GRACE_FILE = path.join(CACHE_DIR, 'grace.json');
+const EXTENSION_DIR = process.env.NFTOKEN_EXTENSION
+  ? path.resolve(process.env.NFTOKEN_EXTENSION)
+  : path.join(__dirname, 'extension');
+const PROFILE_DIR = path.join(CACHE_DIR, 'browser');
 const CHROME_CIPHERS = [
   'TLS_AES_128_GCM_SHA256',
   'TLS_AES_256_GCM_SHA384',
@@ -234,47 +237,36 @@ async function fetchCaptchaConfig() {
   };
 }
 
-function readGrace() {
-  try {
-    const raw = fs.readFileSync(GRACE_FILE, 'utf8');
-    const data = JSON.parse(raw);
-    if (
-      data &&
-      typeof data.token === 'string' &&
-      data.token.length > 8 &&
-      Number.isFinite(data.expiresAt) &&
-      data.expiresAt - 5000 > Date.now()
-    ) {
-      return { token: data.token, expiresAt: data.expiresAt };
-    }
-  } catch {
-    return null;
-  }
-  return null;
+function unwrapApi(payload) {
+  if (payload && payload.status === true && payload.data) return payload.data;
+  return payload;
 }
 
-function saveGrace(grace) {
-  if (!grace || typeof grace.token !== 'string' || grace.token.length <= 8) return;
-  if (!Number.isFinite(grace.expiresAt) || grace.expiresAt <= Date.now()) return;
-  try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(
-      GRACE_FILE,
-      `${JSON.stringify({ token: grace.token, expiresAt: grace.expiresAt, savedAt: Date.now() }, null, 2)}\n`,
-      { mode: 0o600 }
+async function browserApiJson(session, requestPath) {
+  const result = await session.evaluate(
+    `(async () => {
+      const response = await fetch(${JSON.stringify(requestPath)}, {
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      const text = await response.text();
+      return {
+        status: response.status,
+        contentType: response.headers.get('content-type') || '',
+        text
+      };
+    })()`,
+    30000
+  );
+  if (!result || result.status !== 200) {
+    throw new AppError(
+      `Server menolak permintaan (HTTP ${result ? result.status : '?'}). Coba lagi beberapa saat lagi.`
     );
-  } catch (error) {
-    console.log(yellow(`Gagal menyimpan grace token: ${error.message}`));
   }
-}
-
-function clearGrace() {
   try {
-    fs.unlinkSync(GRACE_FILE);
-  } catch (error) {
-    if (error.code !== 'ENOENT') {
-      console.log(yellow(`Gagal menghapus grace token lama: ${error.message}`));
-    }
+    return JSON.parse(result.text);
+  } catch {
+    throw new AppError('Respons server bukan JSON yang valid.');
   }
 }
 
@@ -464,26 +456,14 @@ function streamGenerate(body) {
   });
 }
 
-function isCaptchaError(error) {
-  return (
-    error instanceof AppError &&
-    error.status === 403 &&
-    error.data &&
-    error.data.requiresHCaptcha === true
-  );
-}
-
-async function runGenerate(country, auth = {}) {
+async function runGenerate(country) {
   const body = {
     count: 1,
     country,
     stream: true,
     excludeEmails: []
   };
-  if (auth.hcaptchaToken) body.hcaptchaToken = auth.hcaptchaToken;
-  if (auth.graceToken) body.hcaptchaGraceToken = auth.graceToken;
   const result = await streamGenerate(body);
-  if (result.grace) saveGrace(result.grace);
   for (const message of result.errors) console.log(yellow(`Peringatan: ${message}`));
   if (!result.tokens.length) {
     throw new AppError(result.errors[0] || 'Tidak ada token yang berhasil dibuat.');
@@ -715,12 +695,16 @@ class BrowserSession {
     });
   }
 
-  async evaluate(expression) {
-    const response = await this.send('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true
-    });
+  async evaluate(expression, timeout = 15000) {
+    const response = await this.send(
+      'Runtime.evaluate',
+      {
+        expression,
+        awaitPromise: true,
+        returnByValue: true
+      },
+      timeout
+    );
     if (response.exceptionDetails) {
       const text =
         (response.exceptionDetails.exception && response.exceptionDetails.exception.description) ||
@@ -759,41 +743,67 @@ class BrowserSession {
         this.closed = true;
       }
     }
-    try {
-      fs.rmSync(this.profile, { recursive: true, force: true });
-    } catch {
-      return;
-    }
+  }
+}
+
+function findSolverExtension() {
+  try {
+    fs.accessSync(path.join(EXTENSION_DIR, 'manifest.json'), fs.constants.R_OK);
+    return EXTENSION_DIR;
+  } catch {
+    return null;
+  }
+}
+
+function browserProfileInUse() {
+  try {
+    const target = fs.readlinkSync(path.join(PROFILE_DIR, 'SingletonLock'));
+    const pid = Number(target.slice(target.lastIndexOf('-') + 1));
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === 'EPERM');
   }
 }
 
 async function launchBrowser() {
   const executable = findChrome();
   if (!executable) throw new AppError('Chrome atau Chromium tidak ditemukan.');
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nftoken-'));
+  fs.mkdirSync(PROFILE_DIR, { recursive: true, mode: 0o700 });
+  if (browserProfileInUse()) {
+    throw new AppError('Profil browser sedang dipakai proses lain. Tutup browser NFToken yang masih terbuka.');
+  }
+  try {
+    fs.rmSync(path.join(PROFILE_DIR, 'DevToolsActivePort'), { force: true });
+  } catch {
+    // File port lama yang tidak bisa dihapus tidak menghalangi Chrome menulis port baru.
+  }
   const state = { error: null, exited: false };
   const sandboxFlags =
     process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0
       ? ['--no-sandbox', '--disable-dev-shm-usage']
       : [];
-  const child = spawn(
-    executable,
-    [
-      '--remote-debugging-port=0',
-      `--user-data-dir=${profile}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-networking',
-      '--disable-component-update',
-      '--disable-sync',
-      '--disable-extensions',
-      '--disable-features=Translate,MediaRouter',
-      '--window-size=1280,900',
-      ...sandboxFlags,
-      `${BASE_URL}/`
-    ],
-    { stdio: 'ignore' }
-  );
+  const extension = findSolverExtension();
+  const args = [
+    '--remote-debugging-port=0',
+    `--user-data-dir=${PROFILE_DIR}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--disable-sync',
+    '--disable-features=Translate,MediaRouter',
+    '--window-size=1280,900',
+    ...sandboxFlags
+  ];
+  if (extension) {
+    args.push(`--load-extension=${extension}`, `--disable-extensions-except=${extension}`);
+  } else {
+    args.push('--disable-extensions');
+  }
+  args.push(`${BASE_URL}/`);
+  const child = spawn(executable, args, { stdio: 'ignore' });
   child.on('error', (error) => {
     state.error = error;
   });
@@ -801,17 +811,12 @@ async function launchBrowser() {
     state.exited = true;
   });
   try {
-    const port = await waitForFile(path.join(profile, 'DevToolsActivePort'), 30000, state);
+    const port = await waitForFile(path.join(PROFILE_DIR, 'DevToolsActivePort'), 30000, state);
     const target = await waitForTarget(port, 30000);
-    return await BrowserSession.connect(target.webSocketDebuggerUrl, child, profile);
+    return await BrowserSession.connect(target.webSocketDebuggerUrl, child, PROFILE_DIR);
   } catch (error) {
     try {
       child.kill();
-    } catch {
-      state.exited = true;
-    }
-    try {
-      fs.rmSync(profile, { recursive: true, force: true });
     } catch {
       state.exited = true;
     }
@@ -833,40 +838,72 @@ async function poll(check, timeout, interval, message) {
   throw new AppError(message || 'Waktu habis.');
 }
 
-async function captureGrace(session) {
+const CAPTCHA_PATCH = `(() => {
+  if (window.__nftCaptchaPatched) {
+    window.__nftCaptchaToken = null;
+    window.__nftCaptchaBlocked = [];
+    return 'reset';
+  }
+  window.__nftCaptchaPatched = true;
+  window.__nftCaptchaToken = null;
+  window.__nftCaptchaBlocked = [];
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (url.indexOf('/api/generate') !== -1 && init && typeof init.body === 'string') {
+      try {
+        const body = JSON.parse(init.body);
+        if (body.hcaptchaToken) {
+          window.__nftCaptchaToken = body.hcaptchaToken;
+          window.__nftCaptchaBlocked.push({ at: Date.now(), length: body.hcaptchaToken.length });
+          return Promise.resolve(new Response(JSON.stringify({
+            success: false,
+            requiresHCaptcha: true,
+            error: 'captured'
+          }), { status: 403, headers: { 'content-type': 'application/json' } }));
+        }
+      } catch (error) {}
+    }
+    return originalFetch(input, init);
+  };
+  return 'patched';
+})()`;
+
+async function solveCaptcha(session) {
   await poll(
     async () =>
       session.evaluate(`(() => {
         try { window.Swal && Swal.close(); } catch (error) {}
-        document.querySelectorAll('.swal2-container').forEach((element) => element.remove());
+        document.querySelectorAll('.swal2-container').forEach((element) => {
+          if (element.querySelector('#wa-channel-cta')) element.remove();
+        });
         const button = document.querySelector('#btn-generate');
         if (!button || button.disabled) return null;
         return button.textContent || 'siap';
       })()`),
-    30000,
+    60000,
     500,
     'Halaman NFToken tidak siap. Coba lagi.'
   );
+  await session.send('Page.bringToFront');
+  await session.evaluate(CAPTCHA_PATCH);
   await session.evaluate(`(() => {
     const button = document.querySelector('#btn-generate');
     if (button) button.click();
     return true;
   })()`);
-  console.log(dim('Menunggu verifikasi hCaptcha...'));
+  console.log(dim('Menyelesaikan hCaptcha otomatis...'));
   return poll(
     async () => {
       const state = await session.evaluate(`(() => {
-        let grace = null;
-        try { grace = JSON.parse(sessionStorage.getItem('nftoken_hcaptcha_grace') || 'null'); } catch (error) {}
-        document.querySelectorAll('.swal2-container').forEach((element) => {
-          if (element.querySelector('#wa-channel-cta')) element.remove();
-        });
+        const token = window.__nftCaptchaToken;
         const toast = document.querySelector('.swal2-title')?.textContent || '';
-        return { grace, toast };
+        return {
+          token: typeof token === 'string' ? token : null,
+          toast
+        };
       })()`);
-      if (state.grace && typeof state.grace.token === 'string' && state.grace.token.length > 8) {
-        return state.grace;
-      }
+      if (state.token) return state.token;
       if (/gagal|stok habis|tidak tersedia|error/i.test(state.toast)) {
         const error = new AppError(state.toast.trim());
         error.fatal = true;
@@ -876,106 +913,136 @@ async function captureGrace(session) {
     },
     VERIFY_TIMEOUT,
     700,
-    'Verifikasi hCaptcha tidak selesai. Coba lagi.'
+    'hCaptcha tidak selesai. Pastikan solver aktif, lalu coba lagi.'
   );
 }
 
-async function promptGrace(prompt) {
-  console.log('');
-  console.log(bold('Verifikasi hCaptcha'));
-  console.log(`1. Buka ${BASE_URL}/ di browser.`);
-  console.log('2. Klik Generate Token, lalu selesaikan verifikasi hCaptcha.');
-  console.log('3. Buka DevTools (F12) > Console, jalankan:');
-  console.log(cyan('   copy(sessionStorage.getItem("nftoken_hcaptcha_grace"))'));
-  console.log('4. Tempel hasilnya di bawah (JSON lengkap atau token saja).');
-  const value = (await prompt.ask('Grace token (kosong = batal): ')).trim();
-  if (!value) return null;
-  if (value.startsWith('{')) {
+async function generateInBrowser(session, country, count = 1) {
+  const code = JSON.stringify(String(country || 'RANDOM').toUpperCase());
+  const result = await session.evaluate(
+    `(async () => {
+      const token = window.__nftCaptchaToken;
+      if (!token) return { error: 'Token hCaptcha tidak tersedia.' };
+      return await new Promise((resolve) => {
+        const request = new XMLHttpRequest();
+        request.open('POST', '/api/generate');
+        request.setRequestHeader('Content-Type', 'application/json');
+        request.timeout = ${GENERATE_TIMEOUT};
+        request.onload = () => resolve({
+          status: request.status,
+          contentType: request.getResponseHeader('content-type') || '',
+          text: request.responseText
+        });
+        request.onerror = () => resolve({ error: 'Gagal menghubungi server.' });
+        request.ontimeout = () => resolve({ error: 'Generate timeout.' });
+        request.send(JSON.stringify({
+          count: ${count},
+          country: ${code},
+          stream: true,
+          excludeEmails: [],
+          hcaptchaToken: token
+        }));
+      });
+    })()`,
+    GENERATE_TIMEOUT + 30000
+  );
+  if (!result || result.error) {
+    throw new AppError((result && result.error) || 'Generate di browser gagal.');
+  }
+  if (result.status === 403) {
     let data = null;
     try {
-      data = JSON.parse(value);
+      data = JSON.parse(result.text);
     } catch {
       data = null;
     }
-    const token = data && typeof data.token === 'string' ? data.token.trim() : '';
-    const expiresAt = data ? Number(data.expiresAt) : 0;
-    if (token.length > 8) {
-      return {
-        token,
-        expiresAt: Number.isFinite(expiresAt) && expiresAt > Date.now() ? expiresAt : Date.now() + 5 * 60 * 1000
-      };
+    const error = new AppError((data && data.error) || 'Server menolak verifikasi hCaptcha.');
+    error.status = 403;
+    error.data = data;
+    throw error;
+  }
+  if (result.status !== 200) {
+    throw new AppError(`Generate gagal (HTTP ${result.status}).`);
+  }
+  if (!/text\/event-stream/i.test(result.contentType)) {
+    let data = null;
+    try {
+      data = JSON.parse(result.text);
+    } catch {
+      data = null;
     }
-    console.log(yellow('JSON grace token tidak valid.'));
-    return null;
+    if (data && data.success === false) throw new AppError(data.error || 'Generate gagal.');
+    throw new AppError('Respons generate tidak dikenali.');
   }
-  if (value.length <= 8) {
-    console.log(yellow('Grace token terlalu pendek.'));
-    return null;
+  const events = [];
+  for (const block of String(result.text).split(/\r?\n\r?\n/)) {
+    const event = parseSseBlock(block);
+    if (event) events.push(event);
   }
-  return { token: value, expiresAt: Date.now() + 5 * 60 * 1000 };
+  const tokens = events
+    .filter((event) => event.type === 'token' && event.token)
+    .map((event) => event.token);
+  const warnings = events
+    .filter((event) => event.type === 'error' && event.error)
+    .map((event) => errorText(event.error));
+  for (const warning of warnings) console.log(yellow(`Peringatan: ${warning}`));
+  if (!tokens.length) {
+    throw new AppError(warnings[0] || 'Tidak ada token yang berhasil dibuat.');
+  }
+  countriesCache = null;
+  return tokens;
 }
 
-async function obtainGrace(prompt) {
-  if (!canOpenBrowser()) {
-    if (!findChrome()) console.log(yellow('Chrome/Chromium tidak ditemukan.'));
-    else console.log(yellow('Tidak ada tampilan grafis untuk membuka browser.'));
-    return promptGrace(prompt);
-  }
-  console.log('');
-  console.log(bold('Verifikasi hCaptcha'));
-  console.log('Browser akan dibuka. Selesaikan centang "Aku manusia" di jendela browser.');
-  const answer = (await prompt.ask('Lanjutkan? (Y/n): ')).trim().toLowerCase();
-  if (answer === 'n') return promptGrace(prompt);
-  let session = null;
-  try {
-    session = await launchBrowser();
-    const grace = await captureGrace(session);
-    console.log(green('Verifikasi berhasil.'));
-    return {
-      token: grace.token,
-      expiresAt: Number(grace.expiresAt) || Date.now() + 5 * 60 * 1000
-    };
-  } catch (error) {
-    printError(error);
-    return promptGrace(prompt);
-  } finally {
-    if (session) await session.close();
-  }
-}
-
-async function generateTokens(prompt, country) {
+async function generateTokens(prompt, country, session = null) {
   let captcha;
-  try {
-    captcha = await fetchCaptchaConfig();
-  } catch {
+  if (session) {
     captcha = { enabled: true, siteKey: '' };
+    try {
+      const payload = unwrapApi(await browserApiJson(session, '/api/hcaptcha'));
+      captcha = {
+        enabled: Boolean(payload.enabled),
+        siteKey: typeof payload.siteKey === 'string' ? payload.siteKey : ''
+      };
+    } catch {
+      // Asumsikan hCaptcha aktif; server tetap menolak generate bila belum selesai.
+    }
+  } else {
+    try {
+      captcha = await fetchCaptchaConfig();
+    } catch {
+      captcha = { enabled: true, siteKey: '' };
+    }
   }
   if (!captcha.enabled) {
     return runGenerate(country);
   }
-  let grace = readGrace();
-  if (grace) {
-    const minutes = Math.max(1, Math.ceil((grace.expiresAt - Date.now()) / 60000));
-    console.log(dim(`Grace token aktif (sekitar ${minutes} menit).`));
-    try {
-      return await runGenerate(country, { graceToken: grace.token });
-    } catch (error) {
-      if (!isCaptchaError(error)) throw error;
-      clearGrace();
-      console.log(yellow('Grace token tidak valid. Verifikasi ulang...'));
+  let ownSession = false;
+  if (!session) {
+    if (!canOpenBrowser()) {
+      throw new AppError('Solver hCaptcha otomatis membutuhkan Chrome/Chromium dengan tampilan grafis (DISPLAY).');
     }
+    if (!findSolverExtension()) {
+      throw new AppError('Modul solver hCaptcha tidak ditemukan. Set NFTOKEN_EXTENSION ke folder extension.');
+    }
+    session = await launchBrowser();
+    ownSession = true;
   }
-  const fresh = await obtainGrace(prompt);
-  if (!fresh) return [];
-  saveGrace(fresh);
   try {
-    return await runGenerate(country, { graceToken: fresh.token });
-  } catch (error) {
-    if (isCaptchaError(error)) {
-      clearGrace();
-      throw new AppError('Server menolak verifikasi hCaptcha. Coba lagi.');
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await solveCaptcha(session);
+      console.log(green('hCaptcha berhasil diselesaikan.'));
+      try {
+        return await generateInBrowser(session, country);
+      } catch (error) {
+        lastError = error;
+        if (!(error instanceof AppError && error.status === 403) || attempt === 1) throw error;
+        console.log(yellow('Token hCaptcha ditolak server. Menyelesaikan ulang...'));
+      }
     }
-    throw error;
+    throw lastError;
+  } finally {
+    if (ownSession) await session.close();
   }
 }
 
@@ -1081,10 +1148,12 @@ function printBanner() {
   console.log(dim(`Sumber: ${BASE_URL}/`));
 }
 
-async function chooseCountry(prompt) {
+async function chooseCountry(prompt, session = null) {
   let data;
   try {
-    data = await fetchCountries();
+    data = session
+      ? unwrapApi(await browserApiJson(session, '/api/countries?limit=250'))
+      : await fetchCountries();
   } catch (error) {
     printError(error);
     return null;
@@ -1116,7 +1185,9 @@ async function chooseCountry(prompt) {
     if (!input) continue;
     if (input.toLowerCase() === 'r') {
       try {
-        data = await fetchCountries(true);
+        data = session
+          ? unwrapApi(await browserApiJson(session, '/api/countries?limit=250&refresh=1'))
+          : await fetchCountries(true);
       } catch (error) {
         printError(error);
         return null;
@@ -1173,7 +1244,7 @@ async function chooseCountry(prompt) {
   }
 }
 
-async function showCountryDetail(country) {
+async function showCountryDetail(country, session = null) {
   if (country.code === 'RANDOM') {
     console.log('');
     console.log(bold('Acak (Random Country)'));
@@ -1184,7 +1255,9 @@ async function showCountryDetail(country) {
     }
     return { available: true };
   }
-  const data = await fetchCountry(country.code);
+  const data = session
+    ? unwrapApi(await browserApiJson(session, `/api/countries?country=${encodeURIComponent(country.code)}`))
+    : await fetchCountry(country.code);
   const count = Number(data.count) || 0;
   const available = data.available !== false && count > 0;
   const enabled = data.tool_enabled !== false;
@@ -1201,38 +1274,59 @@ async function showCountryDetail(country) {
 }
 
 async function generateFlow(prompt) {
-  let country = null;
-  while (true) {
-    country = await chooseCountry(prompt);
-    if (!country) return;
-    let detail;
+  const useBrowser = canOpenBrowser() && Boolean(findSolverExtension());
+  let session = null;
+  if (useBrowser) {
     try {
-      detail = await showCountryDetail(country);
+      session = await launchBrowser();
+      await poll(
+        async () => session.evaluate(`(() => Boolean(document.querySelector('#btn-generate')))()`),
+        60000,
+        500,
+        'Halaman NFToken tidak siap. Coba lagi.'
+      );
+    } catch (error) {
+      printError(error);
+      if (session) await session.close();
+      return;
+    }
+  }
+  try {
+    let country = null;
+    while (true) {
+      country = await chooseCountry(prompt, session);
+      if (!country) return;
+      let detail;
+      try {
+        detail = await showCountryDetail(country, session);
+      } catch (error) {
+        printError(error);
+        return;
+      }
+      if (detail.available) break;
+      console.log(yellow('Negara ini belum bisa digunakan. Pilih negara lain.'));
+    }
+    console.log('');
+    console.log(dim(`Membuat token untuk ${country.name} (${country.code})...`));
+    let tokens;
+    try {
+      tokens = await generateTokens(prompt, country.code, session);
     } catch (error) {
       printError(error);
       return;
     }
-    if (detail.available) break;
-    console.log(yellow('Negara ini belum bisa digunakan. Pilih negara lain.'));
+    if (!tokens.length) {
+      console.log(yellow('Tidak ada token yang dibuat.'));
+      return;
+    }
+    for (let index = 0; index < tokens.length; index += 1) {
+      renderToken(tokens[index], index + 1);
+    }
+    console.log('');
+    console.log(green('Selesai.'));
+  } finally {
+    if (session) await session.close();
   }
-  console.log('');
-  console.log(dim(`Membuat token untuk ${country.name} (${country.code})...`));
-  let tokens;
-  try {
-    tokens = await generateTokens(prompt, country.code);
-  } catch (error) {
-    printError(error);
-    return;
-  }
-  if (!tokens.length) {
-    console.log(yellow('Tidak ada token yang dibuat.'));
-    return;
-  }
-  for (let index = 0; index < tokens.length; index += 1) {
-    renderToken(tokens[index], index + 1);
-  }
-  console.log('');
-  console.log(green('Selesai.'));
 }
 
 async function readMultiline(prompt) {
@@ -1352,7 +1446,6 @@ module.exports = {
   AppError,
   CHROME_CIPHERS,
   apiJson,
-  captureGrace,
   chooseCountry,
   convertCookie,
   fetchCaptchaConfig,
@@ -1362,9 +1455,7 @@ module.exports = {
   generateTokens,
   launchBrowser,
   parseSseBlock,
-  readGrace,
   renderToken,
-  saveGrace,
   showCountryDetail,
   streamGenerate
 };
